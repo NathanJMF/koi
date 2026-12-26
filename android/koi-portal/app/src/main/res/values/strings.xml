@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Koi Portal</string>
+    <string name="accessibility_service_label">Koi Portal Accessibility</string>
+    <string name="accessibility_service_description">Provides UI hierarchy inspection and gesture dispatch for Koi Portal.</string>
+    <string name="ime_service_label">Koi Portal IME</string>
+</resources>

@@ -1,0 +1,49 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Android / Gradle
+android/koi-portal/.gradle/
+android/koi-portal/build/
+android/koi-portal/app/build/
+android/koi-portal/local.properties
+android/koi-portal/*.iml
+android/koi-portal/.idea/
+android/koi-portal/captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.idsig
+*.keystore
+*.jks
+.kotlin/
+
+# Secrets, certs, tokens, runtime state
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.token
+runtime.json
+
+# Packaging / Dist
+dist/
+*.tar.gz
+*.zip
+*.deb
+*.msi
+SHA256SUMS.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

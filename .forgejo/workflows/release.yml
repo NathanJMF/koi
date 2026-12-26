@@ -1,0 +1,241 @@
+name: Koi Multi-OS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0); defaults to Cargo.toml workspace version"
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 (.tar.gz + .deb)
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CRATE_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "${CRATE_VERSION}" ]]; then
+            echo "ERROR: Could not parse [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${CRATE_VERSION}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Release tag '${TAG}' must match ^v[0-9]+\\.[0-9]+\\.[0-9]+$" >&2
+            exit 1
+          fi
+          TAG_VERSION="${TAG#v}"
+          if [[ "${TAG_VERSION}" != "${CRATE_VERSION}" ]]; then
+            echo "ERROR: Release tag '${TAG}' does not match Cargo.toml version '${CRATE_VERSION}'" >&2
+            exit 1
+          fi
+          echo "version=${CRATE_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify zero aws-lc crates and run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq 'name = "aws-lc(-rs|-sys|-fips-sys)?"' Cargo.lock; then
+            echo "ERROR: aws-lc crate detected in Cargo.lock!" >&2
+            exit 1
+          fi
+          cargo test --workspace --locked
+
+      - name: Build Linux release binaries
+        shell: bash
+        run: cargo build --release --locked --bin koi-runtime --bin koi
+
+      - name: Build Android Portal APKs (when Android SDK is present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-/opt/android-sdk}"
+          mkdir -p target/packages
+          if [[ -d "${SDK_DIR}" ]] && command -v gradle >/dev/null 2>&1; then
+            export ANDROID_HOME="${SDK_DIR}"
+            (cd android/koi-portal && gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon)
+            if [[ -f android/koi-portal/app/build/outputs/apk/debug/app-debug.apk ]]; then
+              cp android/koi-portal/app/build/outputs/apk/debug/app-debug.apk target/packages/koi-portal-debug.apk
+            fi
+            if [[ -f android/koi-portal/app/build/outputs/apk/release/app-release.apk ]]; then
+              cp android/koi-portal/app/build/outputs/apk/release/app-release.apk target/packages/koi-portal-release.apk
+            elif [[ -f android/koi-portal/app/build/outputs/apk/release/app-release-unsigned.apk ]]; then
+              cp android/koi-portal/app/build/outputs/apk/release/app-release-unsigned.apk target/packages/koi-portal-release.apk
+            fi
+          else
+            echo "INFO: Android SDK/Gradle not present on runner; packaging Rust binaries without inline APK build."
+          fi
+
+      - name: Package Linux tar.gz and .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p target/packages
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          BUNDLE="${STAGE}/koi-${TAG}-linux-x86_64"
+          mkdir -p "${BUNDLE}/systemd"
+          install -m 0755 target/release/koi-runtime "${BUNDLE}/koi-runtime"
+          install -m 0755 target/release/koi "${BUNDLE}/koi"
+          install -m 0755 packaging/linux/install.sh "${BUNDLE}/install.sh"
+          install -m 0644 packaging/systemd/koi-runtime.service "${BUNDLE}/systemd/koi-runtime.service"
+          if [[ -f target/packages/koi-portal-debug.apk ]]; then
+            install -m 0644 target/packages/koi-portal-debug.apk "${BUNDLE}/koi-portal-debug.apk"
+          fi
+          if [[ -f target/packages/koi-portal-release.apk ]]; then
+            install -m 0644 target/packages/koi-portal-release.apk "${BUNDLE}/koi-portal-release.apk"
+          fi
+
+          tar -C "${STAGE}" -czf "target/packages/koi-${TAG}-linux-x86_64.tar.gz" "koi-${TAG}-linux-x86_64"
+          bash packaging/linux/build-deb.sh "${VERSION}"
+
+      - name: Upload Linux release artifacts
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: koi-linux-x86_64
+          path: |
+            target/packages/koi-*-linux-x86_64.tar.gz
+            target/packages/koi_*_amd64.deb
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x86_64 (.zip)
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"(\d+\.\d+\.\d+(?:-[^"]+)?)"') {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $crateVersion = $Matches[1]
+          $inputTag = if ($null -ne $env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
+          $tag = if ($env:EVENT_NAME -eq "push") {
+            $env:REF_NAME
+          } elseif ($inputTag) {
+            $inputTag
+          } else {
+            "v$crateVersion"
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Release tag '$tag' must match ^v[0-9]+\.[0-9]+\.[0-9]+$"
+          }
+          $tagVersion = $tag.Substring(1)
+          if ($tagVersion -ne $crateVersion) {
+            throw "Release tag '$tag' does not match Cargo.toml version '$crateVersion'"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Verify zero aws-lc crates and run tests
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path Cargo.lock -Pattern 'name = "aws-lc(-rs|-sys|-fips-sys)?"'
+          if ($hits) {
+            throw "aws-lc crate detected in Cargo.lock!"
+          }
+          cargo test --workspace --locked
+
+      - name: Build Windows release binaries
+        shell: pwsh
+        run: cargo build --release --locked --bin koi-runtime --bin koi
+
+      - name: Package Windows x86_64 zip
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Path target/packages -Force | Out-Null
+          $stage = Join-Path target/packages ("koi-" + $tag + "-windows-x86_64")
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item target/release/koi-runtime.exe (Join-Path $stage "koi-runtime.exe")
+          Copy-Item target/release/koi.exe (Join-Path $stage "koi.exe")
+          Copy-Item packaging/windows/install.ps1 (Join-Path $stage "install.ps1")
+          $zipPath = Join-Path target/packages ("koi-" + $tag + "-windows-x86_64.zip")
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows release artifacts
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: koi-windows-x86_64
+          path: target/packages/koi-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Aggregate SHA256SUMS & Publish Forgejo Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download all OS release artifacts
+        uses: https://code.forgejo.org/forgejo/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          LC_ALL=C sha256sum \
+            koi-*-linux-x86_64.tar.gz \
+            koi_*_amd64.deb \
+            koi-*-windows-x86_64.zip \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Forgejo Release
+        uses: https://code.forgejo.org/actions/forgejo-release@v2
+        with:
+          direction: upload
+          url: ${{ forgejo.server_url }}
+          repo: ${{ forgejo.repository }}
+          sha: ${{ forgejo.sha }}
+          tag: ${{ needs.build-linux.outputs.tag }}
+          title: "Koi ${{ needs.build-linux.outputs.tag }}"
+          release-dir: release-assets
+          override: true
+          token: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}

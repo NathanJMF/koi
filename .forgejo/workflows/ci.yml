@@ -1,0 +1,159 @@
+name: Koi CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Workspace, Packaging & Hygiene (Ubuntu 26.04)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Verify zero aws-lc crates and zero rustls tls12 feature
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq 'name = "aws-lc(-rs|-sys|-fips-sys)?"' Cargo.lock; then
+            echo "ERROR: aws-lc crate detected in Cargo.lock! Koi pins TLS to ring only." >&2
+            grep -nE 'name = "aws-lc' Cargo.lock >&2
+            exit 1
+          fi
+          if cargo tree --workspace --target all -e normal,build | grep -Eq 'aws-lc(-rs|-sys|-fips-sys)?'; then
+            echo "ERROR: aws-lc crate detected in cargo tree!" >&2
+            cargo tree --workspace --target all -e normal,build | grep -E 'aws-lc(-rs|-sys|-fips-sys)?' >&2
+            exit 1
+          fi
+          if cargo tree --workspace -e features -i rustls | grep -Eq 'feature "tls12"'; then
+            echo "ERROR: rustls tls12 feature detected! Koi enforces TLS 1.3 only." >&2
+            cargo tree --workspace -e features -i rustls | grep -E 'feature "tls12"' >&2
+            exit 1
+          fi
+          echo "OK: Zero aws-lc crates and zero rustls tls12 features."
+
+      - name: Check Rust formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (zero warnings)
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust workspace tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Validate Linux packaging scripts and LF line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n packaging/linux/install.sh
+          bash -n packaging/linux/build-deb.sh
+          for f in \
+            packaging/linux/install.sh \
+            packaging/linux/build-deb.sh \
+            packaging/systemd/koi-runtime.service \
+            packaging/windows/install.ps1 \
+            .forgejo/workflows/ci.yml \
+            .forgejo/workflows/release.yml \
+            docs/SECURITY.md; do
+            if grep -q $'\r' "$f"; then
+              echo "ERROR: CRLF detected in $f (must be LF)" >&2
+              exit 1
+            fi
+          done
+          echo "OK: Packaging scripts and LF line endings verified."
+
+      - name: Zero-PII repository sanity check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git grep -nE '(192\.168\.[0-9]+\.[0-9]+|C:\\Users\\[A-Za-z0-9._-]+\\|/home/[A-Za-z0-9._-]+/)' -- ':!*.lock' ':!.forgejo/workflows/ci.yml'; then
+            echo "ERROR: Potential private LAN IP or personal user path detected!" >&2
+            exit 1
+          fi
+          echo "OK: Zero-PII sanity check passed."
+
+      - name: Optional Android Portal APK unit tests (when Android SDK is present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-/opt/android-sdk}"
+          if [[ -d "${SDK_DIR}" ]] && command -v gradle >/dev/null 2>&1; then
+            export ANDROID_HOME="${SDK_DIR}"
+            (cd android/koi-portal && gradle testDebugUnitTest --no-daemon)
+          else
+            echo "INFO: Android SDK/Gradle not installed in generic runner image; skipping APK test."
+          fi
+
+  rust-windows:
+    name: Rust Workspace & PowerShell Syntax (Windows 11)
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Verify zero aws-lc crates and zero rustls tls12 feature
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path Cargo.lock -Pattern 'name = "aws-lc(-rs|-sys|-fips-sys)?"'
+          if ($hits) {
+            Write-Error "aws-lc crate detected in Cargo.lock! Koi pins TLS to ring only."
+            $hits | ForEach-Object { Write-Host $_.Line }
+            exit 1
+          }
+          $treeHits = cargo tree --workspace --target all -e normal,build | Select-String -Pattern 'aws-lc(-rs|-sys|-fips-sys)?'
+          if ($treeHits) {
+            Write-Error "aws-lc crate detected in cargo tree!"
+            $treeHits | ForEach-Object { Write-Host $_.Line }
+            exit 1
+          }
+          $tls12Hits = cargo tree --workspace -e features -i rustls | Select-String -Pattern 'feature "tls12"'
+          if ($tls12Hits) {
+            Write-Error "rustls tls12 feature detected! Koi enforces TLS 1.3 only."
+            $tls12Hits | ForEach-Object { Write-Host $_.Line }
+            exit 1
+          }
+          Write-Host "OK: Zero aws-lc crates and zero rustls tls12 features on Windows."
+
+      - name: Check Rust workspace (all targets)
+        shell: pwsh
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run Rust workspace tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Validate PowerShell installer AST syntax and strict ASCII encoding
+        shell: pwsh
+        run: |
+          $path = (Resolve-Path packaging/windows/install.ps1).Path
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          foreach ($b in $bytes) {
+            if ($b -gt 127) {
+              throw "Non-ASCII byte ($b) detected in packaging/windows/install.ps1 (must be strict ASCII for PowerShell 5.1+)."
+            }
+          }
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            $path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "OK: packaging/windows/install.ps1 is strict ASCII and parsed cleanly."
